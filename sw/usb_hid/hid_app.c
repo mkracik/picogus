@@ -41,8 +41,9 @@ static struct
   uint8_t report_count;
   tuh_hid_report_info_t report_info[MAX_REPORT];
 #ifdef USB_MOUSE
+  uint8_t daddr;                          // device address, 0 when not mounted
   bool is_mouse;                          // this instance is a mouse we decode
-  bool use_boot_layout;                   // true => decode via boot-protocol layout
+  bool proto_pending;                     // still waiting for its SET_PROTOCOL(report)
   uint8_t layout_count;                   // number of parsed report layouts
   hid_mouse_layout_t layout[MAX_REPORT];  // generic HID descriptor field maps
 #endif
@@ -209,6 +210,39 @@ static inline void process_sony_ds4(uint8_t const* report, uint16_t len)
 // TinyUSB Callbacks
 //--------------------------------------------------------------------+
 
+#ifdef USB_MOUSE
+// Ask the next mouse instance still waiting for it to switch to report protocol.
+// Only one control transfer can be in flight at a time, so the requests are
+// chained through tuh_hid_set_protocol_complete_cb().
+static void request_next_report_protocol(void)
+{
+    for (uint8_t i = 0; i < CFG_TUH_HID; i++) {
+        if (!hid_info[i].proto_pending) continue;
+        hid_info[i].proto_pending = false;
+        if (tuh_hid_set_protocol(hid_info[i].daddr, i, HID_PROTOCOL_REPORT)) return;
+        // Couldn't ask: the instance stays in boot protocol and is decoded as such.
+        DBG_PRINTF("err(%d:%d) can't set report protocol\r\n", hid_info[i].daddr, i);
+    }
+}
+
+// Invoked once every interface of a device is configured. Until this point we are
+// running inside the host stack's set-config chain, which owns the one and only
+// control transfer: issuing our own from tuh_hid_mount_cb() steals it, the next
+// interface's SET_IDLE silently fails, and the rest of the device (on a G903, the
+// interfaces carrying mouse motion) never mounts.
+void tuh_mount_cb(uint8_t dev_addr)
+{
+    (void) dev_addr;
+    request_next_report_protocol();
+}
+
+void tuh_hid_set_protocol_complete_cb(uint8_t dev_addr, uint8_t instance, uint8_t protocol)
+{
+    DBG_PRINTF("HID dev:%d inst:%d protocol=%d\r\n", dev_addr, instance, protocol);
+    request_next_report_protocol();
+}
+#endif
+
 // Invoked when device with hid interface is mounted
 // Report descriptor is also available for use. tuh_hid_parse_report_descriptor()
 // can be used to parse common/simple enough descriptor.
@@ -226,8 +260,9 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
 
 #ifdef USB_MOUSE
     // Reset per-instance mouse routing state.
+    hid_info[instance].daddr = dev_addr;
     hid_info[instance].is_mouse = false;
-    hid_info[instance].use_boot_layout = false;
+    hid_info[instance].proto_pending = false;
     hid_info[instance].layout_count = 0;
 
     // Recognize a mouse from its report descriptor. This handles report-protocol
@@ -239,23 +274,19 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
     }
     if (nlayouts > 0) {
         hid_info[instance].is_mouse = true;
-        hid_info[instance].use_boot_layout = false;
         hid_info[instance].layout_count = nlayouts;
-        DBG_PRINTF("HID mouse: %u report layout(s), using report protocol\r\n", nlayouts);
-        // Request report protocol so incoming reports follow the parsed descriptor.
-        tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_REPORT);
-        if (!tuh_hid_receive_report(dev_addr, instance)) {
-            DBG_PRINTF("err(%d:%d) can't recv HID report\r\n", dev_addr, instance);
-        }
-        return;
-    }
-    if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
-        // Boot mouse whose descriptor was missing/oversized/unparseable: fall back
-        // to the fixed boot-protocol layout.
+        // The host stack put boot-capable interfaces into boot protocol during
+        // set-config; ask for report protocol so the parsed field map applies. The
+        // request has to wait until enumeration finishes, see tuh_mount_cb().
+        hid_info[instance].proto_pending = (itf_protocol != HID_ITF_PROTOCOL_NONE);
+        DBG_PRINTF("HID mouse: %u report layout(s)\r\n", nlayouts);
+    } else if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
+        // Boot mouse whose descriptor was missing/oversized/unparseable: leave it in
+        // the boot protocol the host stack already selected and decode that layout.
         hid_info[instance].is_mouse = true;
-        hid_info[instance].use_boot_layout = true;
         DBG_PUTS("HID mouse: falling back to boot protocol");
-        tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_BOOT);
+    }
+    if (hid_info[instance].is_mouse) {
         if (!tuh_hid_receive_report(dev_addr, instance)) {
             DBG_PRINTF("err(%d:%d) can't recv HID report\r\n", dev_addr, instance);
         }
@@ -263,14 +294,11 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
     }
 #endif
 
-    // By default host stack will use activate boot protocol on supported interface.
-    // Therefore for this simple example, we only need to parse generic report descriptor (with built-in parser)
+    // The host stack already forces boot protocol on boot-capable interfaces during
+    // set-config, so only interfaces without it need their descriptor parsed here.
     if (itf_protocol == HID_ITF_PROTOCOL_NONE) {
         hid_info[instance].report_count = tuh_hid_parse_report_descriptor(hid_info[instance].report_info, MAX_REPORT, desc_report, desc_len);
         DBG_PRINTF("HID has %u reports \r\n", hid_info[instance].report_count);
-    } else {
-        // force boot protocol
-        tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_BOOT);
     }
 
     // request to receive report
@@ -284,6 +312,12 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance)
 {
     DBG_PRINTF("HID dev:%d inst:%d unmounted\r\n", dev_addr, instance);
+#ifdef USB_MOUSE
+    hid_info[instance].daddr = 0;
+    hid_info[instance].is_mouse = false;
+    hid_info[instance].proto_pending = false;
+    hid_info[instance].layout_count = 0;
+#endif
 }
 
 //--------------------------------------------------------------------+
@@ -356,6 +390,18 @@ static inline void process_generic_report(uint8_t dev_addr, uint8_t instance, ui
 }
 
 #ifdef USB_MOUSE
+// Whether this instance's reports currently follow the parsed descriptor rather
+// than the boot layout. Asked per report because SET_PROTOCOL(report) is issued
+// after enumeration and may complete late, or be stalled by the device.
+static inline bool mouse_uses_report_layout(uint8_t dev_addr, uint8_t instance)
+{
+    if (!hid_info[instance].layout_count) return false;
+    // Interfaces with no boot support are never sent SET_PROTOCOL and are in report
+    // protocol per the HID spec; boot-capable ones follow their live protocol mode.
+    if (tuh_hid_interface_protocol(dev_addr, instance) == HID_ITF_PROTOCOL_NONE) return true;
+    return tuh_hid_get_protocol(dev_addr, instance) == HID_PROTOCOL_REPORT;
+}
+
 // Decode a report-protocol mouse report using the field map parsed at mount time,
 // then hand the normalized motion/buttons to the serial-mouse emulation.
 static inline void decode_mouse_report(uint8_t instance, uint8_t const* report, uint16_t len)
@@ -395,15 +441,15 @@ static inline void decode_mouse_report(uint8_t instance, uint8_t const* report, 
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* report, uint16_t len)
 {
 #ifdef USB_MOUSE
-    // Route mice by the per-instance state determined at mount time. We must NOT
-    // key off tuh_hid_interface_protocol() here: it returns the static
-    // bInterfaceProtocol (still MOUSE) even after we switch the device to report
-    // protocol, which would misparse report-format payloads as boot layout.
+    // Route mice by the per-instance state recorded at mount time. We must NOT key
+    // the boot/report decision off tuh_hid_interface_protocol(): it returns the
+    // static bInterfaceProtocol (still MOUSE) even after the device is switched to
+    // report protocol, which would misparse report-format payloads as boot layout.
     if (hid_info[instance].is_mouse) {
-        if (hid_info[instance].use_boot_layout) {
-            sermouse_process_report((hid_mouse_report_t const*) report);
-        } else {
+        if (mouse_uses_report_layout(dev_addr, instance)) {
             decode_mouse_report(instance, report, len);
+        } else {
+            sermouse_process_report((hid_mouse_report_t const*) report);
         }
         if (!tuh_hid_receive_report(dev_addr, instance)) {
             DBG_PRINTF("err(%d:%d) can't recv HID report\r\n", dev_addr, instance);
