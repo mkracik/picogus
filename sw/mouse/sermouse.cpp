@@ -132,23 +132,31 @@ uint32_t sermouse_done() {
 }
 
 // -----------------------
-// TinyUSB HID Boot Protocol mouse report callback
-// TODO: most mice do not support wheel in Boot Protocol report (it is optional there)
-// TODO: some mice erroneously send Report ID in Boot Protocol reports
-void sermouse_process_report(hid_mouse_report_t const * report) {
+// width-agnostic motion entry point
+// accepts already-decoded relative motion + button state from any mouse layout
+void sermouse_process_motion(int32_t dx, int32_t dy, int32_t dwheel, uint8_t buttons) {
     if ((mouse_state.initialized == 0) || (mouse_state.state != SERMOUSE_STATE_RUN)) return;
 
     // get current packet index
     uint8_t current_packet_idx = mouse_state.current_buf;
     struct sermouse_packet_t *pkt = mouse_state.pkt + current_packet_idx;
 
-    // accumulate motion data
-    pkt->x += report->x;
-    pkt->y += report->y;
-    pkt->z += report->wheel;
+    // accumulate motion data (int16 accumulators, clamped when the packet is sent)
+    pkt->x += dx;
+    pkt->y += dy;
+    pkt->z += dwheel;
 
     // replace button data
-    mouse_state.buttons = report->buttons;
+    mouse_state.buttons = buttons;
+}
+
+// -----------------------
+// TinyUSB HID Boot Protocol mouse report callback (fallback for mice we decode
+// via boot protocol rather than the generic HID descriptor parser)
+// TODO: most mice do not support wheel in Boot Protocol report (it is optional there)
+// TODO: some mice erroneously send Report ID in Boot Protocol reports
+void sermouse_process_report(hid_mouse_report_t const * report) {
+    sermouse_process_motion(report->x, report->y, report->wheel, report->buttons);
 }
 
 // -------------------------

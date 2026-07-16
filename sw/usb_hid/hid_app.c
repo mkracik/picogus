@@ -32,6 +32,7 @@
 #endif
 #ifdef USB_MOUSE
 #include "sermouse.h"
+#include "hid_mouse_parser.h"
 #endif
 
 #define MAX_REPORT 4
@@ -39,6 +40,12 @@ static struct
 {
   uint8_t report_count;
   tuh_hid_report_info_t report_info[MAX_REPORT];
+#ifdef USB_MOUSE
+  bool is_mouse;                          // this instance is a mouse we decode
+  bool use_boot_layout;                   // true => decode via boot-protocol layout
+  uint8_t layout_count;                   // number of parsed report layouts
+  hid_mouse_layout_t layout[MAX_REPORT];  // generic HID descriptor field maps
+#endif
 } hid_info[CFG_TUH_HID];
 
 #ifdef USB_JOYSTICK
@@ -217,6 +224,45 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
 
     DBG_PRINTF("HID protocol=%s\r\n", protocol_str[itf_protocol]);
 
+#ifdef USB_MOUSE
+    // Reset per-instance mouse routing state.
+    hid_info[instance].is_mouse = false;
+    hid_info[instance].use_boot_layout = false;
+    hid_info[instance].layout_count = 0;
+
+    // Recognize a mouse from its report descriptor. This handles report-protocol
+    // mice, gaming mice with wide (16-bit) deltas, and wireless receivers (e.g.
+    // Logitech Lightspeed) that emit report-ID-prefixed, non-boot-layout reports.
+    uint8_t nlayouts = 0;
+    if (desc_report && desc_len) {
+        nlayouts = hidmouse_parse(desc_report, desc_len, hid_info[instance].layout, MAX_REPORT);
+    }
+    if (nlayouts > 0) {
+        hid_info[instance].is_mouse = true;
+        hid_info[instance].use_boot_layout = false;
+        hid_info[instance].layout_count = nlayouts;
+        DBG_PRINTF("HID mouse: %u report layout(s), using report protocol\r\n", nlayouts);
+        // Request report protocol so incoming reports follow the parsed descriptor.
+        tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_REPORT);
+        if (!tuh_hid_receive_report(dev_addr, instance)) {
+            DBG_PRINTF("err(%d:%d) can't recv HID report\r\n", dev_addr, instance);
+        }
+        return;
+    }
+    if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
+        // Boot mouse whose descriptor was missing/oversized/unparseable: fall back
+        // to the fixed boot-protocol layout.
+        hid_info[instance].is_mouse = true;
+        hid_info[instance].use_boot_layout = true;
+        DBG_PUTS("HID mouse: falling back to boot protocol");
+        tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_BOOT);
+        if (!tuh_hid_receive_report(dev_addr, instance)) {
+            DBG_PRINTF("err(%d:%d) can't recv HID report\r\n", dev_addr, instance);
+        }
+        return;
+    }
+#endif
+
     // By default host stack will use activate boot protocol on supported interface.
     // Therefore for this simple example, we only need to parse generic report descriptor (with built-in parser)
     if (itf_protocol == HID_ITF_PROTOCOL_NONE) {
@@ -309,9 +355,63 @@ static inline void process_generic_report(uint8_t dev_addr, uint8_t instance, ui
     }
 }
 
+#ifdef USB_MOUSE
+// Decode a report-protocol mouse report using the field map parsed at mount time,
+// then hand the normalized motion/buttons to the serial-mouse emulation.
+static inline void decode_mouse_report(uint8_t instance, uint8_t const* report, uint16_t len)
+{
+    hid_mouse_layout_t const* L = NULL;
+    uint8_t const* payload = report;
+    uint16_t plen = len;
+
+    if (hid_info[instance].layout_count == 1 && hid_info[instance].layout[0].report_id == 0) {
+        // Single report, no report-ID prefix.
+        L = &hid_info[instance].layout[0];
+    } else {
+        // Report-ID-prefixed: first byte selects the layout, payload follows.
+        if (len < 1) return;
+        uint8_t const rpt_id = report[0];
+        for (uint8_t i = 0; i < hid_info[instance].layout_count; i++) {
+            if (hid_info[instance].layout[i].report_id == rpt_id) {
+                L = &hid_info[instance].layout[i];
+                break;
+            }
+        }
+        payload = report + 1;
+        plen = len - 1;
+    }
+    if (!L) return;  // a report ID we don't track (e.g. battery / HID++ status)
+
+    int32_t dx = hidmouse_extract(payload, plen, &L->x);
+    int32_t dy = hidmouse_extract(payload, plen, &L->y);
+    int32_t dz = hidmouse_extract(payload, plen, &L->wheel);
+    uint8_t buttons = (uint8_t) hidmouse_extract(payload, plen, &L->buttons);
+
+    sermouse_process_motion(dx, dy, dz, buttons);
+}
+#endif
+
 // Invoked when received report from device via interrupt endpoint
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* report, uint16_t len)
 {
+#ifdef USB_MOUSE
+    // Route mice by the per-instance state determined at mount time. We must NOT
+    // key off tuh_hid_interface_protocol() here: it returns the static
+    // bInterfaceProtocol (still MOUSE) even after we switch the device to report
+    // protocol, which would misparse report-format payloads as boot layout.
+    if (hid_info[instance].is_mouse) {
+        if (hid_info[instance].use_boot_layout) {
+            sermouse_process_report((hid_mouse_report_t const*) report);
+        } else {
+            decode_mouse_report(instance, report, len);
+        }
+        if (!tuh_hid_receive_report(dev_addr, instance)) {
+            DBG_PRINTF("err(%d:%d) can't recv HID report\r\n", dev_addr, instance);
+        }
+        return;
+    }
+#endif
+
     uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
     switch (itf_protocol) {

@@ -125,13 +125,14 @@ function(config_target TARGET_NAME MULTIFW)
         target_link_libraries(${TARGET_NAME} xinput_host)
         target_compile_definitions(${TARGET_NAME} PRIVATE USB_JOYSTICK=1)
     endif()
-    if (USB_MOUSE) 
+    if (USB_MOUSE)
         # USB Mouse stuff
         target_include_directories(${TARGET_NAME} PUBLIC ${CMAKE_CURRENT_LIST_DIR}/mouse)
         target_compile_definitions(${TARGET_NAME} PRIVATE USB_MOUSE=1)
         target_sources(${TARGET_NAME} PRIVATE
             mouse/8250uart.cpp
             mouse/sermouse.cpp
+            usb_hid/hid_mouse_parser.c
         )
     endif()
     if(CDROM)

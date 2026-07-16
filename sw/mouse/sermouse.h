@@ -128,8 +128,12 @@ uint8_t sermouse_get_report_rate_hz();
 // core1 side
 void sermouse_core1_task();
 
-// mouse HID report callback
+// mouse HID report callback (TinyUSB boot-protocol layout)
 void sermouse_process_report(hid_mouse_report_t const * report);
+
+// width-agnostic motion entry point: accepts already-decoded relative motion and
+// button state from any mouse layout (used by the generic HID descriptor parser)
+void sermouse_process_motion(int32_t dx, int32_t dy, int32_t dwheel, uint8_t buttons);
 
 #ifdef __cplusplus
 }
