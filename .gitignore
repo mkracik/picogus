@@ -6,6 +6,7 @@
 *.obj
 *.o
 build/
+out/
 *.kicad_prl
 fp-info-cache
 .vscode
